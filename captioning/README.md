@@ -87,3 +87,64 @@ recordings with more than one speaker.
 .venv/bin/pip install pytest
 .venv/bin/python -m pytest captioning/tests
 ```
+
+## Audio description (prototype)
+
+> **Status: untested against the Claude API.** The request to Claude has
+> never been run. The SDK call, the structured output and the server-side
+> fallback settings are written from the documentation but haven't been
+> checked against a live response, and the prompt hasn't been judged on real
+> output. What has been tested:
+> - The unit tests (`captioning/tests/test_wsu_describe.py`).
+> - A `--dry-run` on a short synthetic slide video. Scene detection, keyframes
+>   and fitting to speech pauses worked as expected.
+>
+> Start with a short clip and review the results before using it on
+> collections.
+
+`wsu_describe.py` drafts an audio description track: short narration of what
+is on screen, timed to fit pauses in the speech. It uses Claude on keyframes,
+so **this step sends still frames and the transcript to Anthropic's API**.
+Check that a recording can go to a cloud service before running it.
+
+```bash
+export ANTHROPIC_API_KEY=...        # or run `ant auth login` once
+.venv/bin/python captioning/wsu_describe.py lecture.mp4 --dry-run   # free: scenes, frames, cost estimate
+.venv/bin/python captioning/wsu_describe.py lecture.mp4
+```
+
+How it works:
+
+1. It splits the video into scenes wherever the picture changes, and takes a
+   fresh look at least every 30 s (`--max-scene`).
+2. It saves one keyframe per scene to `<name>.frames/`.
+3. It finds pauses in speech using `<name>.words.json`. If that file doesn't
+   exist yet, it runs Whisper first.
+4. It sends the frames to Claude in batches of 20, each with the nearby speech
+   and a word limit sized to its pause. Claude writes a description, or skips
+   scenes that add nothing new.
+
+Outputs:
+
+| File | What it is |
+| --- | --- |
+| `<name>.<lang>.descriptions.vtt` | WebVTT descriptions track. |
+| `<name>.descriptions.json` | Every scene with its frame, pause, word limit, text and a status. |
+
+Scene statuses in the JSON:
+
+| Status | Meaning |
+| --- | --- |
+| `fits` | The description fits in its pause. |
+| `over_time` | Claude went over the word limit, so the narration overlaps speech. |
+| `no_pause` | There's no gap in speech; this scene needs extended description, which means pausing the video. |
+| `skipped` | Claude judged that nothing new is on screen. |
+| `failed` | The API call failed or Claude declined. |
+
+Rough cost with the default model (`claude-opus-5-5`): about 850 input tokens
+per scene, so an hour-long lecture with about 150 scenes is roughly a dollar.
+`--dry-run` prints the estimate for a specific file.
+
+The output is a first draft for a describer to review against the keyframes in
+the JSON. It is not a finished, compliant track. Many web players won't read a
+VTT descriptions track aloud on their own; Able Player is one that will.
