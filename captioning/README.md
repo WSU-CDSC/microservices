@@ -95,7 +95,10 @@ recordings with more than one speaker.
 > fallback settings are written from the documentation but haven't been
 > checked against a live response, and the prompt hasn't been judged on real
 > output. What has been tested:
-> - The unit tests (`captioning/tests/test_wsu_describe.py`).
+> - The unit tests (`captioning/tests/test_wsu_describe.py`), including how
+>   answers, refusals and answers cut off at `max_tokens` are handled.
+> - The request built by the installed `anthropic` SDK (2.16), sent to a local
+>   mock server, so the parameters are accepted by the SDK.
 > - A `--dry-run` on a short synthetic slide video. Scene detection, keyframes
 >   and fitting to speech pauses worked as expected.
 >
