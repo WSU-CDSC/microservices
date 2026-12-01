@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import io
 import json
 import logging
 import math
@@ -182,7 +181,8 @@ def description_cues(scenes: list[Scene], wpm: float) -> list[Cue]:
             else:
                 s.status = "fits"
         else:
-            start, end = s.start, s.start + spoken
+            start = max(s.start, spoken_until + 0.3)
+            end = start + spoken
             s.status = "no_pause"
             s.notes.append("no pause in speech; needs extended description (pause the video)")
         cues.append(Cue(start, end, s.text))
@@ -305,35 +305,73 @@ def build_request_content(title: str, batch: list[Scene], earlier: list[Scene]) 
     return content
 
 
-def describe_scenes(scenes: list[Scene], title: str, model: str, effort: str, batch_size: int) -> dict:
+# JSON schema for Claude's answer (structured output guarantees it matches,
+# unless the response is cut short by a refusal or max_tokens).
+DESCRIPTIONS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "descriptions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "scene": {"type": "integer"},
+                    "describe": {"type": "boolean"},
+                    "text": {"type": "string"},
+                },
+                "required": ["scene", "describe", "text"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["descriptions"],
+    "additionalProperties": False,
+}
+
+
+def parse_descriptions(response) -> tuple[list[dict] | None, str]:
+    """(descriptions, "") from a response, or (None, why) when there are none.
+
+    Checks stop_reason before parsing: a refused or truncated response holds
+    partial JSON, which would otherwise raise and lose the whole video.
+    """
+    if response.stop_reason == "refusal":
+        category = getattr(response.stop_details, "category", None)
+        return None, f"declined (refusal{f', {category}' if category else ''})"
+    if response.stop_reason == "max_tokens":
+        return None, "answer cut off at max_tokens; try a smaller --batch-size"
+    text = "".join(b.text for b in response.content if b.type == "text")
+    try:
+        data = json.loads(text)
+        return [d for d in data["descriptions"] if isinstance(d, dict)], ""
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, f"unreadable answer ({response.stop_reason}): {exc}"
+
+
+def describe_scenes(
+    scenes: list[Scene], title: str, model: str, effort: str, batch_size: int, client=None
+) -> dict:
     import anthropic
-    from pydantic import BaseModel
 
-    class SceneDescription(BaseModel):
-        scene: int
-        describe: bool
-        text: str
-
-    class Descriptions(BaseModel):
-        descriptions: list[SceneDescription]
-
-    client = anthropic.Anthropic()
+    client = client or anthropic.Anthropic()
     usage = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
-    by_index = {s.index: s for s in scenes}
     done: list[Scene] = []
 
     for i in range(0, len(scenes), batch_size):
         batch = scenes[i : i + batch_size]
+        by_index = {s.index: s for s in batch}
         label = f"scenes {batch[0].index}-{batch[-1].index}"
         log.info("Describing %s of %d", label, len(scenes))
         try:
-            response = client.beta.messages.parse(
+            response = client.beta.messages.create(
                 model=model,
                 max_tokens=16000,
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": build_request_content(title, batch, done)}],
-                output_format=Descriptions,
-                output_config={"effort": effort},
+                output_config={
+                    "effort": effort,
+                    "format": {"type": "json_schema", "schema": DESCRIPTIONS_SCHEMA},
+                },
                 # On a safety decline, the API retries on a fallback model in the same call.
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
@@ -350,25 +388,23 @@ def describe_scenes(scenes: list[Scene], title: str, model: str, effort: str, ba
         usage["requests"] += 1
         usage["input_tokens"] += response.usage.input_tokens
         usage["output_tokens"] += response.usage.output_tokens
-        if response.stop_reason == "refusal" or response.parsed_output is None:
-            reason = response.stop_reason
-            if response.stop_details:
-                reason += f" ({response.stop_details.category})"
-            log.error("No descriptions for %s: stop_reason=%s", label, reason)
-            _mark_failed(batch, f"no output: {reason}")
+        items, problem = parse_descriptions(response)
+        if items is None:
+            log.error("No descriptions for %s: %s", label, problem)
+            _mark_failed(batch, problem)
             continue
 
-        for item in response.parsed_output.descriptions:
-            scene = by_index.get(item.scene)
-            if scene is None or scene not in batch:
+        for item in items:
+            scene = by_index.get(item.get("scene"))
+            if scene is None:
                 continue
-            scene.describe = item.describe
-            scene.text = item.text.strip() if item.describe else ""
-            scene.status = "described" if item.describe else "skipped"
+            scene.describe = bool(item.get("describe"))
+            scene.text = str(item.get("text", "")).strip() if scene.describe else ""
+            scene.status = "described" if scene.text else "skipped"
         for scene in batch:
             if scene.status == "pending":
                 _mark_failed([scene], "missing from Claude's answer")
-            elif scene.describe:
+            elif scene.status == "described":
                 done.append(scene)
     return usage
 

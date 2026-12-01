@@ -10,7 +10,7 @@ from wsu_caption import (  # noqa: E402
     Word,
     build_cues,
     gather_inputs,
-    glob_escape,
+    existing_captions,
     load_words,
     parse_args,
     render_vtt,
@@ -127,10 +127,18 @@ def test_gather_inputs(tmp_path):
         gather_inputs(["missing.mp4"], None)
 
 
-def test_glob_escape_handles_ytdlp_ids(tmp_path):
+def test_existing_captions_handles_ytdlp_ids(tmp_path):
     stem = "Lecture [abc123]"
     (tmp_path / f"{stem}.en.vtt").touch()
-    assert list(tmp_path.glob(f"{glob_escape(stem)}.*.vtt"))
+    assert existing_captions(tmp_path, stem) == [tmp_path / f"{stem}.en.vtt"]
+
+
+def test_existing_captions_ignores_other_inputs_and_descriptions(tmp_path):
+    (tmp_path / "talk.v2.en.vtt").touch()  # captions for talk.v2.mp4
+    (tmp_path / "talk.en.descriptions.vtt").touch()  # wsu_describe.py output
+    assert existing_captions(tmp_path, "talk") == []
+    (tmp_path / "talk.es.vtt").touch()
+    assert existing_captions(tmp_path, "talk") == [tmp_path / "talk.es.vtt"]
 
 
 def test_english_model_rejects_other_language():

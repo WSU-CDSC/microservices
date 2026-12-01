@@ -1,5 +1,9 @@
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -9,6 +13,7 @@ from wsu_describe import (  # noqa: E402
     build_request_content,
     choose_slot,
     description_cues,
+    describe_scenes,
     detect_scenes,
     keyframe_time,
     plan,
@@ -92,3 +97,69 @@ def test_request_content_interleaves_frames(tmp_path):
     assert "A podium." in content[0]["text"]
     assert "Scene 3, 00:01:01.000" in content[1]["text"] and "Word limit: 7" in content[1]["text"]
     assert content[2]["type"] == "image"
+
+
+def test_no_pause_description_does_not_overlap_previous():
+    a = Scene(1, 0.0, 2.0, 1.0, slot=(0.0, 1.5), describe=True, text="one two three four five six")
+    b = Scene(2, 2.0, 4.0, 3.0, slot=None, describe=True, text="seven eight")
+    first, second = description_cues([a, b], wpm=160)
+    assert second.start >= first.end
+
+
+# --- Claude responses, with a stand-in client (no network) ----------------
+
+
+def _response(text, stop_reason="end_turn", category=None):
+    return SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=text)],
+        stop_reason=stop_reason,
+        stop_details=SimpleNamespace(category=category) if stop_reason == "refusal" else None,
+        usage=SimpleNamespace(input_tokens=100, output_tokens=20),
+    )
+
+
+class FakeClient:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.requests.append(kwargs)
+        return self.responses.pop(0)
+
+
+@pytest.fixture
+def scenes(tmp_path):
+    pytest.importorskip("anthropic")
+    frame = tmp_path / "f.jpg"
+    frame.write_bytes(b"jpeg")
+    return [Scene(i, i * 5.0, i * 5.0 + 5, i * 5.0 + 1, keyframe=str(frame)) for i in (1, 2, 3)]
+
+
+def test_describe_scenes_reads_answer(scenes):
+    answer = {"descriptions": [
+        {"scene": 1, "describe": True, "text": " A podium. "},
+        {"scene": 2, "describe": False, "text": "ignored"},
+        {"scene": 99, "describe": True, "text": "not in batch"},
+    ]}
+    client = FakeClient(_response(json.dumps(answer)))
+    usage = describe_scenes(scenes, "t", "claude-opus-5-5", "medium", 20, client=client)
+    assert [(s.status, s.text) for s in scenes] == [
+        ("described", "A podium."), ("skipped", ""), ("failed", ""),
+    ]
+    assert usage["requests"] == 1
+    request = client.requests[0]
+    assert request["output_config"]["format"]["type"] == "json_schema"
+    assert request["fallbacks"] == "default"
+
+
+@pytest.mark.parametrize("stop_reason, note", [("refusal", "declined"), ("max_tokens", "max_tokens")])
+def test_cut_short_batch_fails_without_losing_others(scenes, stop_reason, note):
+    good = json.dumps({"descriptions": [{"scene": 3, "describe": True, "text": "A chart."}]})
+    client = FakeClient(_response('{"descriptions": [{"sc', stop_reason, "cyber"), _response(good))
+    describe_scenes(scenes, "t", "claude-opus-5-5", "medium", 2, client=client)
+    assert [s.status for s in scenes] == ["failed", "failed", "described"]
+    assert note in scenes[0].notes[0]
+    # the second batch still gets the earlier context (none described yet) and runs
+    assert len(client.requests) == 2

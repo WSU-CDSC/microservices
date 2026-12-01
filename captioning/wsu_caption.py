@@ -16,6 +16,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import sys
 import textwrap
 from dataclasses import asdict, dataclass
@@ -320,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
             if path.name.endswith(WORDS_SUFFIX):
                 words, lang = load_words(path)
             else:
-                existing = list(out.glob(f"{glob_escape(stem)}.*.vtt"))
+                existing = existing_captions(out, stem)
                 if existing and not args.overwrite:
                     log.info("Skipping %s (already captioned: %s)", path.name, existing[0].name)
                     skipped += 1
@@ -347,9 +348,15 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if failed else 0
 
 
-def glob_escape(text: str) -> str:
-    """Escape glob metacharacters (yt-dlp names contain [video-id])."""
-    return "".join(f"[{c}]" if c in "*?[]" else c for c in text)
+def existing_captions(out: Path, stem: str) -> list[Path]:
+    """Caption files already made for ``stem``: exactly ``<stem>.<lang>.vtt``.
+
+    Not ``talk.v2.en.vtt`` (another input) or ``talk.en.descriptions.vtt``
+    (wsu_describe.py output). Stems can contain glob characters, e.g. yt-dlp's
+    ``[video-id]``, so match names rather than globbing.
+    """
+    pattern = re.compile(re.escape(stem) + r"\.[a-z]{2,3}(?:-[A-Za-z0-9]+)?\.vtt")
+    return sorted(p for p in out.glob("*.vtt") if pattern.fullmatch(p.name))
 
 
 if __name__ == "__main__":
