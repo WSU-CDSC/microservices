@@ -1,0 +1,37 @@
+name: Captioning tests
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "captioning/**"
+      - ".github/workflows/captioning-tests.yml"
+  pull_request:
+    paths:
+      - "captioning/**"
+      - ".github/workflows/captioning-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported (README says 3.10+) and a current release.
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: captioning/requirements.txt
+      - name: Install dependencies
+        run: pip install -r captioning/requirements.txt pytest
+      # Unit tests only: no Whisper model download and no Claude API calls.
+      - name: Run tests
+        run: python -m pytest -v captioning/tests

@@ -9,10 +9,15 @@ from wsu_caption import (  # noqa: E402
     CueRules,
     Word,
     build_cues,
+    download,
     gather_inputs,
     existing_captions,
+    find_collisions,
+    legacy_captions,
     load_words,
+    main,
     parse_args,
+    plan_outputs,
     render_vtt,
     save_words,
     stem_of,
@@ -122,9 +127,53 @@ def test_gather_inputs(tmp_path):
     links.write_text("# comment\nhttps://example.org/v\n\n")
     urls, files = gather_inputs([str(tmp_path)], links)
     assert urls == ["https://example.org/v"]
-    assert files == [tmp_path / "a.mp4"]
+    assert files == [(tmp_path / "a.mp4", Path("."))]
     with pytest.raises(SystemExit):
         gather_inputs(["missing.mp4"], None)
+
+
+def test_gather_inputs_mirrors_subfolders(tmp_path):
+    for sub in ("a", "b"):
+        (tmp_path / "in" / sub).mkdir(parents=True)
+        (tmp_path / "in" / sub / "intro.mp4").touch()
+    single = tmp_path / "solo.mp3"
+    single.touch()
+    _, files = gather_inputs([str(tmp_path / "in"), str(single)], None)
+    assert files == [
+        (tmp_path / "in" / "a" / "intro.mp4", Path("a")),
+        (tmp_path / "in" / "b" / "intro.mp4", Path("b")),
+        (single, Path(".")),
+    ]
+    assert find_collisions(files) == {}
+
+
+def test_find_collisions_reports_same_output_name(tmp_path):
+    files = [
+        (tmp_path / "x" / "intro.mp4", Path(".")),
+        (tmp_path / "y" / "intro.mov", Path(".")),
+        (tmp_path / "intro.words.json", Path(".")),
+        (tmp_path / "other.mp4", Path(".")),
+    ]
+    assert find_collisions(files) == {Path("intro"): [p for p, _ in files[:3]]}
+
+
+def test_main_refuses_colliding_inputs(tmp_path):
+    for sub in ("x", "y"):
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "intro.mp4").touch()
+    out = tmp_path / "out"
+    args = [str(tmp_path / "x" / "intro.mp4"), str(tmp_path / "y" / "intro.mp4"), "-o", str(out)]
+    assert main(args) == 2  # fails before loading a model
+    assert not list(out.iterdir())
+
+
+def test_main_skips_captioned_inputs_in_subfolders(tmp_path):
+    (tmp_path / "in" / "a").mkdir(parents=True)
+    (tmp_path / "in" / "a" / "intro.mp4").touch()
+    out = tmp_path / "out"
+    (out / "a").mkdir(parents=True)
+    (out / "a" / "intro.en.vtt").touch()
+    assert main([str(tmp_path / "in"), "-o", str(out)]) == 0  # skipped, no model needed
 
 
 def test_existing_captions_handles_ytdlp_ids(tmp_path):
@@ -145,3 +194,92 @@ def test_english_model_rejects_other_language():
     with pytest.raises(SystemExit):
         parse_args(["x.mp4", "--language", "es"])
     assert parse_args(["x.mp4", "--model", "small", "--language", "auto"]).language == "auto"
+
+
+def test_download_skips_links_that_are_already_captioned(tmp_path, monkeypatch):
+    """The yt-dlp match_filter rejects videos whose captions exist, before download."""
+    import types
+
+    (tmp_path / "Done talk [aaa].en.vtt").touch()
+    seen: dict[str, object] = {}
+
+    class FakeYDL:
+        def __init__(self, params):
+            self.params = dict(params)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def prepare_filename(self, info):
+            return str(tmp_path / f"{info['title']} [{info['id']}].m4a")
+
+        def extract_info(self, url, download):
+            info = {"id": url[-3:], "title": "Done talk" if url.endswith("aaa") else "New talk"}
+            seen[url] = self.params["match_filter"](info, incomplete=False)
+            return info
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYDL
+    fake_utils = types.ModuleType("yt_dlp.utils")
+    fake_utils.DownloadError = Exception
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+    monkeypatch.setitem(sys.modules, "yt_dlp.utils", fake_utils)
+
+    files, failed = download(["https://x/aaa", "https://x/bbb"], tmp_path, video=False)
+    assert seen["https://x/aaa"] and "already captioned" in seen["https://x/aaa"]
+    assert seen["https://x/bbb"] is None
+    assert [f.name for f in files] == ["Done talk [aaa].m4a", "New talk [bbb].m4a"]
+    assert failed == []
+
+
+def test_plan_outputs_rebuilds_words_in_place_and_drops_repeats(tmp_path):
+    media = tmp_path / "in" / "a" / "intro.mp4"
+    words = tmp_path / "captions" / "a" / "intro.words.json"
+    out = tmp_path / "captions"
+    files = [
+        (media, Path("a")),
+        (media, Path(".")),  # same file again, e.g. folder plus subfolder
+        (words, Path(".")),
+    ]
+    assert plan_outputs(files, out) == [(media, out / "a"), (words, words.parent)]
+
+
+def test_rebuild_from_words_writes_next_to_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    words = tmp_path / "captions" / "a" / "intro.words.json"
+    words.parent.mkdir(parents=True)
+    save_words(words, timed("hello there."), "en", "in/a/intro.mp4")
+    assert main([str(words)]) == 0
+    assert (words.parent / "intro.en.vtt").exists()
+    assert not (tmp_path / "captions" / "intro.en.vtt").exists()
+
+
+def test_repeated_input_is_not_a_collision(tmp_path):
+    media = tmp_path / "intro.mp4"
+    media.touch()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "intro.en.vtt").touch()  # already done, so no model is needed
+    assert main([str(media), str(media), "-o", str(out)]) == 0
+
+
+def test_captions_at_old_flat_location_count_only_for_their_source(tmp_path):
+    (tmp_path / "in" / "a").mkdir(parents=True)
+    (tmp_path / "in" / "b").mkdir(parents=True)
+    a = tmp_path / "in" / "a" / "intro.mp4"
+    b = tmp_path / "in" / "b" / "intro.mp4"
+    a.touch()
+    b.touch()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "intro.en.vtt").touch()
+    save_words(out / "intro.words.json", timed("hi"), "en", str(a))
+    assert legacy_captions(out, "intro", a) == [out / "intro.en.vtt"]
+    assert legacy_captions(out, "intro", b) == []
+    assert legacy_captions(out, "other", a) == []  # no words file
+    # End to end: scanning the folder skips a, whose captions are at the old spot.
+    b.unlink()
+    assert main([str(tmp_path / "in"), "-o", str(out)]) == 0

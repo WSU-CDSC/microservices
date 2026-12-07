@@ -42,15 +42,33 @@ you pass `-o DIR`):
 To preview, put the `.vtt` next to the video with the same base name and open
 the video in VLC.
 
+**Folders are mirrored.** When you pass a directory, its subfolders are
+recreated in the output directory, so `interviews/a/intro.mp4` gets
+`captions/a/intro.en.vtt` and `interviews/b/intro.mp4` gets
+`captions/b/intro.en.vtt`. Files and links you name directly go at the top of
+the output directory. An input given twice is captioned once. If two different
+inputs would still write the same file, the script lists them and stops before
+doing any work.
+
+Earlier versions put everything at the top of the output directory. Those
+captions are still recognized, so a rerun won't transcribe them again: a
+`captions/intro.en.vtt` counts as done for `interviews/a/intro.mp4` when
+`captions/intro.words.json` names that file as its source. New captions go in
+the subfolders.
+
 **Rerunning is safe.** Inputs that already have a `.vtt` in the output directory
-are skipped, so an interrupted batch can be restarted. Use `--overwrite` to redo
-them.
+are skipped, so an interrupted batch can be restarted. Links that are already
+captioned are not downloaded again. Use `--overwrite` to redo them.
 
 **Changing the caption layout without re-transcribing.** Pass the
-`.words.json` files back in with new layout options. This takes seconds:
+`.words.json` files back in with new layout options. Each `.vtt` is rewritten
+next to its `.words.json`, wherever that is. This takes seconds:
 
 ```bash
 .venv/bin/python captioning/wsu_caption.py captions/*.words.json --max-chars 32
+
+# Including subfolders
+find captions -name '*.words.json' -exec .venv/bin/python captioning/wsu_caption.py --max-chars 32 {} +
 ```
 
 ## Options
@@ -122,7 +140,9 @@ How it works:
    fresh look at least every 30 s (`--max-scene`).
 2. It saves one keyframe per scene to `<name>.frames/`.
 3. It finds pauses in speech using `<name>.words.json`. If that file doesn't
-   exist yet, it runs Whisper first.
+   exist yet, it runs Whisper first. It looks only at the top of `-o`, so for a
+   video captioned from a folder, point `-o` at its mirrored subfolder (for
+   example `-o captions/a`).
 4. It sends the frames to Claude in batches of 20, each with the nearby speech
    and a word limit sized to its pause. Claude writes a description, or skips
    scenes that add nothing new.
