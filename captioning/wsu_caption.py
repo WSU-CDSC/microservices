@@ -176,8 +176,15 @@ def load_words(path: Path) -> tuple[list[Word], str]:
 # --------------------------------------------------------------------------
 
 
-def download(urls: list[str], dest: Path, video: bool) -> tuple[list[Path], list[str]]:
-    """Fetch each URL (or playlist) with yt-dlp. Returns (files, failed_urls)."""
+def download(
+    urls: list[str], dest: Path, video: bool, skip_existing: bool = True
+) -> tuple[list[Path], list[str]]:
+    """Fetch each URL (or playlist) with yt-dlp. Returns (files, failed_urls).
+
+    With ``skip_existing``, videos that already have captions in ``dest`` are
+    not downloaded again; their expected path is still returned so the caller
+    can count them as skipped.
+    """
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
@@ -191,6 +198,17 @@ def download(urls: list[str], dest: Path, video: bool) -> tuple[list[Path], list
     files: list[Path] = []
     failed: list[str] = []
     with YoutubeDL(opts) as ydl:
+        if skip_existing:
+
+            def already_captioned(info: dict, *, incomplete: bool = False) -> str | None:
+                if incomplete or not info.get("id"):
+                    return None
+                stem = Path(ydl.prepare_filename(info)).stem
+                if existing_captions(dest, stem):
+                    return f"already captioned: {stem}"
+                return None
+
+            ydl.params["match_filter"] = already_captioned
         for url in urls:
             log.info("Downloading %s", url)
             try:
@@ -240,13 +258,21 @@ def stem_of(path: Path) -> str:
     return name[: -len(WORDS_SUFFIX)] if name.endswith(WORDS_SUFFIX) else path.stem
 
 
-def gather_inputs(items: list[str], links_file: Path | None) -> tuple[list[str], list[Path]]:
-    """Split inputs into URLs and local files (directories are scanned)."""
+def gather_inputs(
+    items: list[str], links_file: Path | None
+) -> tuple[list[str], list[tuple[Path, Path]]]:
+    """Split inputs into URLs and local files (directories are scanned).
+
+    Each file comes with the subfolder of the output directory its captions
+    go in. Files found by scanning a directory keep their place below it, so
+    ``interviews/a/intro.mp4`` and ``interviews/b/intro.mp4`` don't collide.
+    Files named directly go at the top of the output directory.
+    """
     if links_file:
         lines = links_file.read_text(encoding="utf-8").splitlines()
         items = items + [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
     urls: list[str] = []
-    files: list[Path] = []
+    files: list[tuple[Path, Path]] = []
     for item in items:
         if item.startswith(("http://", "https://")):
             urls.append(item)
@@ -254,13 +280,23 @@ def gather_inputs(items: list[str], links_file: Path | None) -> tuple[list[str],
         path = Path(item)
         if path.is_dir():
             files.extend(
-                sorted(p for p in path.rglob("*") if p.suffix.lower() in MEDIA_EXTS)
+                (p, p.parent.relative_to(path))
+                for p in sorted(path.rglob("*"))
+                if p.suffix.lower() in MEDIA_EXTS
             )
         elif path.is_file():
-            files.append(path)
+            files.append((path, Path(".")))
         else:
             raise SystemExit(f"Not a URL, file, or directory: {item}")
     return urls, files
+
+
+def find_collisions(files: list[tuple[Path, Path]]) -> dict[Path, list[Path]]:
+    """Inputs whose outputs would land on the same name: {output stem: inputs}."""
+    by_target: dict[Path, list[Path]] = {}
+    for path, subdir in files:
+        by_target.setdefault(subdir / stem_of(path), []).append(path)
+    return {t: paths for t, paths in by_target.items() if len(paths) > 1}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -310,18 +346,29 @@ def main(argv: list[str] | None = None) -> int:
     urls, files = gather_inputs(args.inputs, args.links)
     failed: list[str] = []
     if urls:
-        downloaded, failed = download(urls, out, args.video)
-        files += downloaded
+        downloaded, failed = download(urls, out, args.video, skip_existing=not args.overwrite)
+        files += [(p, Path(".")) for p in downloaded]
+
+    collisions = find_collisions(files)
+    if collisions:
+        for target, paths in collisions.items():
+            log.error("These inputs would all write %s.*:", out / target)
+            for p in paths:
+                log.error("  %s", p)
+        log.error("Rename them, or caption them in separate runs with different -o directories.")
+        return 2
 
     model = None
     done = skipped = 0
-    for path in files:
+    for path, subdir in files:
         stem = stem_of(path)
+        dest = out / subdir
         try:
+            dest.mkdir(parents=True, exist_ok=True)
             if path.name.endswith(WORDS_SUFFIX):
                 words, lang = load_words(path)
             else:
-                existing = existing_captions(out, stem)
+                existing = existing_captions(dest, stem)
                 if existing and not args.overwrite:
                     log.info("Skipping %s (already captioned: %s)", path.name, existing[0].name)
                     skipped += 1
@@ -330,11 +377,11 @@ def main(argv: list[str] | None = None) -> int:
                     model = load_model(args.model, args.threads)
                 log.info("Transcribing %s", path.name)
                 words, lang = transcribe(model, path, language)
-                save_words(out / f"{stem}{WORDS_SUFFIX}", words, lang, str(path))
+                save_words(dest / f"{stem}{WORDS_SUFFIX}", words, lang, str(path))
             if not words:
                 log.warning("No speech found in %s; no captions written", path.name)
                 continue
-            vtt = out / f"{stem}.{lang}.vtt"
+            vtt = dest / f"{stem}.{lang}.vtt"
             vtt.write_text(render_vtt(build_cues(words, rules)), encoding="utf-8")
             log.info("Wrote %s", vtt)
             done += 1
