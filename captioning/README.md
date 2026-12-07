@@ -36,6 +36,7 @@ you pass `-o DIR`):
 | File | What it is |
 | --- | --- |
 | `<name>.en.vtt` | The captions. The language code comes from `--language`. |
+| `<name>.en.txt` | A plain-text transcript in paragraphs, each starting with its time, e.g. `[00:01:23]`. Turn it off with `--no-transcript`. |
 | `<name>.words.json` | Every word with its start and end time. Keep it to rebuild captions later. |
 | `<name>.<ext>` | The downloaded media, for link inputs only. Audio only unless you pass `--video`. |
 
@@ -60,9 +61,42 @@ the subfolders.
 are skipped, so an interrupted batch can be restarted. Links that are already
 captioned are not downloaded again. Use `--overwrite` to redo them.
 
+**Transcripts.** Recordings with no video, such as oral histories, need a
+transcript rather than captions to meet WCAG 2.1 (success criterion 1.2.1). The `.txt` is also
+easier to read and search than the `.vtt`. A new paragraph starts after a
+sentence ends and the speaker pauses for 2 seconds, after any pause of 5
+seconds, or at the next sentence end once a paragraph runs a minute. Like the
+captions, it needs human review before it is published.
+
+**Names and specialist terms.** Whisper often misspells names, places and
+jargon. List the ones a recording is likely to contain in a text file, one per
+line (`#` starts a comment line), and pass it with `--vocab`:
+
+```text
+# vocab.txt
+Terrell Library
+Manuscripts, Archives, and Special Collections
+Palouse
+Nez Perce
+```
+
+```bash
+.venv/bin/python captioning/wsu_caption.py interviews/ --vocab vocab.txt
+```
+
+The terms are given to Whisper as hints for every 30-second window. Keep the
+list short and specific to the recordings: Whisper only uses about the first
+220 tokens (roughly 100–150 words), and the script warns when the list is
+longer. A long or off-topic list can make Whisper hear the terms where they
+weren't said, so check the output. The terms used are recorded in the
+`.words.json`. The vocabulary only applies when audio is transcribed, so it has
+no effect when rebuilding from `.words.json` files.
+
 **Changing the caption layout without re-transcribing.** Pass the
-`.words.json` files back in with new layout options. Each `.vtt` is rewritten
-next to its `.words.json`, wherever that is. This takes seconds:
+`.words.json` files back in with new layout options. Each `.vtt` (and `.txt`)
+is rewritten next to its `.words.json`, wherever that is. This also makes
+transcripts for recordings captioned before transcripts were added. This takes
+seconds:
 
 ```bash
 .venv/bin/python captioning/wsu_caption.py captions/*.words.json --max-chars 32
@@ -83,6 +117,8 @@ find captions -name '*.words.json' -exec .venv/bin/python captioning/wsu_caption
 | `--min-duration` | 1 | Shortest a caption stays on screen. Short captions extend into the silence after them. |
 | `--threads` | all cores | CPU threads for the model. |
 | `--video` | off | Download full video rather than audio only. |
+| `--vocab` | none | Text file of names and terms to expect, one per line. See above. |
+| `--no-transcript` | off | Don't write the `.txt` transcript. |
 
 A new caption also starts after a sentence ends or after a pause longer than
 one second. When a caption gets too long, the script splits it at a comma or

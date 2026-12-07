@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from wsu_caption import (  # noqa: E402
     CueRules,
     Word,
     build_cues,
+    check_vocab_length,
     download,
     gather_inputs,
     existing_captions,
@@ -17,7 +19,9 @@ from wsu_caption import (  # noqa: E402
     load_words,
     main,
     parse_args,
+    read_vocab,
     plan_outputs,
+    render_transcript,
     render_vtt,
     save_words,
     stem_of,
@@ -254,6 +258,7 @@ def test_rebuild_from_words_writes_next_to_it(tmp_path, monkeypatch):
     save_words(words, timed("hello there."), "en", "in/a/intro.mp4")
     assert main([str(words)]) == 0
     assert (words.parent / "intro.en.vtt").exists()
+    assert (words.parent / "intro.en.txt").read_text() == "[00:00:00] hello there.\n"
     assert not (tmp_path / "captions" / "intro.en.vtt").exists()
 
 
@@ -283,3 +288,97 @@ def test_captions_at_old_flat_location_count_only_for_their_source(tmp_path):
     # End to end: scanning the folder skips a, whose captions are at the old spot.
     b.unlink()
     assert main([str(tmp_path / "in"), "-o", str(out)]) == 0
+
+
+# --- transcript ------------------------------------------------------------
+
+
+def test_transcript_paragraphs_and_timestamps():
+    words = (
+        timed("First point here. Still the first.")
+        + timed("New paragraph after a pause.", start=5)  # sentence end + 2 s pause
+        + timed("Mid sentence and", start=10)
+        + timed("a long gap splits it.", start=3700)  # 5 s+ pause, no sentence end
+    )
+    assert render_transcript(words) == (
+        "[00:00:00] First point here. Still the first.\n\n"
+        "[00:00:05] New paragraph after a pause.\n\n"
+        "[00:00:10] Mid sentence and\n\n"
+        "[01:01:40] a long gap splits it.\n"
+    )
+
+
+def test_transcript_short_pause_or_no_sentence_end_keeps_paragraph():
+    words = timed("One sentence.") + timed("Two sentences.", start=1.5) + timed("and on", start=4)
+    assert render_transcript(words).count("[") == 1
+
+
+def test_transcript_breaks_long_paragraphs_at_sentence_end():
+    words = timed(" ".join(["word."] * 30), step=3)  # 90 s, every word ends a sentence
+    paragraphs = render_transcript(words).strip().split("\n\n")
+    assert len(paragraphs) == 2
+    assert paragraphs[1].startswith("[00:01:")
+
+
+def test_transcript_empty():
+    assert render_transcript([]) == ""
+
+
+# --- vocabulary ------------------------------------------------------------
+
+
+def test_read_vocab(tmp_path):
+    path = tmp_path / "vocab.txt"
+    path.write_text("# WSU names\nTerrell Library\n\n  Manuscripts, Archives, and Special Collections  \nTerrell Library\nC#\n")
+    assert read_vocab(path) == ["Terrell Library", "Manuscripts, Archives, and Special Collections", "C#"]
+
+
+def test_long_vocab_warns(caplog):
+    class Tokenizer:
+        def encode(self, text):
+            return type("Encoding", (), {"ids": text.split()})()
+
+    model = type("Model", (), {"hf_tokenizer": Tokenizer(), "max_length": 448})()
+    check_vocab_length(model, "short list")
+    assert not caplog.records
+    check_vocab_length(model, " ".join(["term"] * 300))
+    assert "only uses the first 223" in caplog.text
+
+
+def _fake_whisper(monkeypatch, calls):
+    import wsu_caption
+
+    monkeypatch.setattr(wsu_caption, "load_model", lambda name, threads: object())
+
+    def fake_transcribe(model, media, language, hotwords=None):
+        calls.append(hotwords)
+        return timed("Welcome to Terrell Library."), "en"
+
+    monkeypatch.setattr(wsu_caption, "transcribe", fake_transcribe)
+
+
+def test_main_passes_vocab_and_writes_transcript(tmp_path, monkeypatch):
+    calls: list = []
+    _fake_whisper(monkeypatch, calls)
+    media = tmp_path / "talk.mp4"
+    media.touch()
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("Terrell Library\nCougars\n")
+    out = tmp_path / "out"
+    assert main([str(media), "-o", str(out), "--vocab", str(vocab)]) == 0
+    assert calls == ["Terrell Library, Cougars"]
+    assert (out / "talk.en.txt").read_text() == "[00:00:00] Welcome to Terrell Library.\n"
+    assert json.loads((out / "talk.words.json").read_text())["vocab"] == ["Terrell Library", "Cougars"]
+
+
+def test_main_no_transcript_and_no_vocab(tmp_path, monkeypatch):
+    calls: list = []
+    _fake_whisper(monkeypatch, calls)
+    media = tmp_path / "talk.mp4"
+    media.touch()
+    out = tmp_path / "out"
+    assert main([str(media), "-o", str(out), "--no-transcript"]) == 0
+    assert calls == [None]
+    assert (out / "talk.en.vtt").exists()
+    assert not (out / "talk.en.txt").exists()
+    assert "vocab" not in json.loads((out / "talk.words.json").read_text())
