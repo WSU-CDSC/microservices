@@ -46,18 +46,29 @@ the video in VLC.
 recreated in the output directory, so `interviews/a/intro.mp4` gets
 `captions/a/intro.en.vtt` and `interviews/b/intro.mp4` gets
 `captions/b/intro.en.vtt`. Files and links you name directly go at the top of
-the output directory. If two inputs would still write the same file, the script
-lists them and stops before doing any work.
+the output directory. An input given twice is captioned once. If two different
+inputs would still write the same file, the script lists them and stops before
+doing any work.
+
+Earlier versions put everything at the top of the output directory. Those
+captions are still recognized, so a rerun won't transcribe them again: a
+`captions/intro.en.vtt` counts as done for `interviews/a/intro.mp4` when
+`captions/intro.words.json` names that file as its source. New captions go in
+the subfolders.
 
 **Rerunning is safe.** Inputs that already have a `.vtt` in the output directory
 are skipped, so an interrupted batch can be restarted. Links that are already
 captioned are not downloaded again. Use `--overwrite` to redo them.
 
 **Changing the caption layout without re-transcribing.** Pass the
-`.words.json` files back in with new layout options. This takes seconds:
+`.words.json` files back in with new layout options. Each `.vtt` is rewritten
+next to its `.words.json`, wherever that is. This takes seconds:
 
 ```bash
 .venv/bin/python captioning/wsu_caption.py captions/*.words.json --max-chars 32
+
+# Including subfolders
+find captions -name '*.words.json' -exec .venv/bin/python captioning/wsu_caption.py --max-chars 32 {} +
 ```
 
 ## Options

@@ -291,12 +291,48 @@ def gather_inputs(
     return urls, files
 
 
-def find_collisions(files: list[tuple[Path, Path]]) -> dict[Path, list[Path]]:
-    """Inputs whose outputs would land on the same name: {output stem: inputs}."""
-    by_target: dict[Path, list[Path]] = {}
+def plan_outputs(files: list[tuple[Path, Path]], out: Path) -> list[tuple[Path, Path]]:
+    """Pair each input with the directory its outputs go in, dropping repeats.
+
+    Media goes in ``out/<subfolder>``. A ``.words.json`` is rebuilt in place,
+    next to itself, so mirrored subfolders stay intact. The same file given
+    twice (a repeated link, or a folder plus one of its subfolders) is kept
+    once, at its first position.
+    """
+    seen: set[Path] = set()
+    jobs: list[tuple[Path, Path]] = []
     for path, subdir in files:
-        by_target.setdefault(subdir / stem_of(path), []).append(path)
+        key = path.resolve()
+        if key in seen:
+            log.debug("Ignoring repeated input %s", path)
+            continue
+        seen.add(key)
+        dest = path.parent if path.name.endswith(WORDS_SUFFIX) else out / subdir
+        jobs.append((path, dest))
+    return jobs
+
+
+def find_collisions(jobs: list[tuple[Path, Path]]) -> dict[Path, list[Path]]:
+    """Inputs whose outputs would land on the same name: {output base: inputs}."""
+    by_target: dict[Path, list[Path]] = {}
+    for path, dest in jobs:
+        by_target.setdefault(dest / stem_of(path), []).append(path)
     return {t: paths for t, paths in by_target.items() if len(paths) > 1}
+
+
+def legacy_captions(out: Path, stem: str, media: Path) -> list[Path]:
+    """Captions for ``media`` left at the top of ``out`` by versions before
+    folders were mirrored. A bare ``<stem>.en.vtt`` could belong to any input
+    with that name, so it only counts if the ``.words.json`` beside it
+    records ``media`` as its source."""
+    words_path = out / f"{stem}{WORDS_SUFFIX}"
+    try:
+        source = json.loads(words_path.read_text(encoding="utf-8"))["source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    if source != str(media) and Path(source).resolve() != media.resolve():
+        return []
+    return existing_captions(out, stem)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -349,10 +385,11 @@ def main(argv: list[str] | None = None) -> int:
         downloaded, failed = download(urls, out, args.video, skip_existing=not args.overwrite)
         files += [(p, Path(".")) for p in downloaded]
 
-    collisions = find_collisions(files)
+    jobs = plan_outputs(files, out)
+    collisions = find_collisions(jobs)
     if collisions:
         for target, paths in collisions.items():
-            log.error("These inputs would all write %s.*:", out / target)
+            log.error("These inputs would all write %s.*:", target)
             for p in paths:
                 log.error("  %s", p)
         log.error("Rename them, or caption them in separate runs with different -o directories.")
@@ -360,24 +397,25 @@ def main(argv: list[str] | None = None) -> int:
 
     model = None
     done = skipped = 0
-    for path, subdir in files:
+    for path, dest in jobs:
         stem = stem_of(path)
-        dest = out / subdir
         try:
             dest.mkdir(parents=True, exist_ok=True)
             if path.name.endswith(WORDS_SUFFIX):
                 words, lang = load_words(path)
             else:
                 existing = existing_captions(dest, stem)
+                if not existing and dest != out:
+                    existing = legacy_captions(out, stem, path)
                 if existing and not args.overwrite:
-                    log.info("Skipping %s (already captioned: %s)", path.name, existing[0].name)
+                    log.info("Skipping %s (already captioned: %s)", path.name, existing[0])
                     skipped += 1
                     continue
                 if model is None:
                     model = load_model(args.model, args.threads)
                 log.info("Transcribing %s", path.name)
                 words, lang = transcribe(model, path, language)
-                save_words(dest / f"{stem}{WORDS_SUFFIX}", words, lang, str(path))
+                save_words(dest / f"{stem}{WORDS_SUFFIX}", words, lang, str(path.resolve()))
             if not words:
                 log.warning("No speech found in %s; no captions written", path.name)
                 continue

@@ -13,9 +13,11 @@ from wsu_caption import (  # noqa: E402
     gather_inputs,
     existing_captions,
     find_collisions,
+    legacy_captions,
     load_words,
     main,
     parse_args,
+    plan_outputs,
     render_vtt,
     save_words,
     stem_of,
@@ -231,3 +233,53 @@ def test_download_skips_links_that_are_already_captioned(tmp_path, monkeypatch):
     assert seen["https://x/bbb"] is None
     assert [f.name for f in files] == ["Done talk [aaa].m4a", "New talk [bbb].m4a"]
     assert failed == []
+
+
+def test_plan_outputs_rebuilds_words_in_place_and_drops_repeats(tmp_path):
+    media = tmp_path / "in" / "a" / "intro.mp4"
+    words = tmp_path / "captions" / "a" / "intro.words.json"
+    out = tmp_path / "captions"
+    files = [
+        (media, Path("a")),
+        (media, Path(".")),  # same file again, e.g. folder plus subfolder
+        (words, Path(".")),
+    ]
+    assert plan_outputs(files, out) == [(media, out / "a"), (words, words.parent)]
+
+
+def test_rebuild_from_words_writes_next_to_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    words = tmp_path / "captions" / "a" / "intro.words.json"
+    words.parent.mkdir(parents=True)
+    save_words(words, timed("hello there."), "en", "in/a/intro.mp4")
+    assert main([str(words)]) == 0
+    assert (words.parent / "intro.en.vtt").exists()
+    assert not (tmp_path / "captions" / "intro.en.vtt").exists()
+
+
+def test_repeated_input_is_not_a_collision(tmp_path):
+    media = tmp_path / "intro.mp4"
+    media.touch()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "intro.en.vtt").touch()  # already done, so no model is needed
+    assert main([str(media), str(media), "-o", str(out)]) == 0
+
+
+def test_captions_at_old_flat_location_count_only_for_their_source(tmp_path):
+    (tmp_path / "in" / "a").mkdir(parents=True)
+    (tmp_path / "in" / "b").mkdir(parents=True)
+    a = tmp_path / "in" / "a" / "intro.mp4"
+    b = tmp_path / "in" / "b" / "intro.mp4"
+    a.touch()
+    b.touch()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "intro.en.vtt").touch()
+    save_words(out / "intro.words.json", timed("hi"), "en", str(a))
+    assert legacy_captions(out, "intro", a) == [out / "intro.en.vtt"]
+    assert legacy_captions(out, "intro", b) == []
+    assert legacy_captions(out, "other", a) == []  # no words file
+    # End to end: scanning the folder skips a, whose captions are at the old spot.
+    b.unlink()
+    assert main([str(tmp_path / "in"), "-o", str(out)]) == 0
