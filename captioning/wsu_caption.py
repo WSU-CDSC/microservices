@@ -67,6 +67,36 @@ def _join(words: list[Word]) -> str:
     return " ".join(w.text for w in words)
 
 
+OPENERS = "\"“‘([{¿¡"
+
+
+def tidy_words(words: list[Word]) -> list[Word]:
+    """Strip spaces from Whisper's words and drop empty ones.
+
+    Whisper starts each new word with a space. A word without one that starts
+    with punctuation, such as ``,000`` after `` 50`` or ``-hand`` after
+    `` left``, continues the word before it, so the two are merged rather than
+    written as ``50 ,000``.
+    """
+    out: list[Word] = []
+    for raw in words:
+        text = raw.text.strip()
+        if not text:
+            continue
+        continues = (
+            out
+            and not raw.text[0].isspace()
+            and not text[0].isalnum()
+            and text[0] not in OPENERS
+        )
+        if continues:
+            prev = out[-1]
+            out[-1] = Word(prev.text + text, prev.start, max(prev.end, raw.end))
+        else:
+            out.append(Word(text, raw.start, raw.end))
+    return out
+
+
 def _clause_split(words: list[Word]) -> int:
     """Index to split an over-full cue at: after the last clause punctuation in
     its second half, otherwise after the last word."""
@@ -82,11 +112,7 @@ def build_cues(words: list[Word], rules: CueRules = CueRules()) -> list[Cue]:
     groups: list[list[Word]] = []
     current: list[Word] = []
 
-    for raw in words:
-        text = raw.text.strip()
-        if not text:
-            continue
-        word = Word(text, raw.start, raw.end)
+    for word in tidy_words(words):
         if current:
             prev = current[-1]
             pause = word.start - prev.end > rules.max_pause
@@ -171,11 +197,7 @@ def render_transcript(
     """
     paragraphs: list[list[Word]] = []
     current: list[Word] = []
-    for raw in words:
-        text = raw.text.strip()
-        if not text:
-            continue
-        word = Word(text, raw.start, raw.end)
+    for word in tidy_words(words):
         if current:
             prev = current[-1]
             pause = word.start - prev.end
@@ -428,7 +450,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--threads", type=int, default=0, help="CPU threads for the model (0 = all)")
     p.add_argument("--video", action="store_true", help="download full video, not just audio")
     p.add_argument("--overwrite", action="store_true", help="redo inputs that already have captions")
-    p.add_argument("--vocab", type=Path, help="text file of names and terms to expect, one per line")
+    p.add_argument(
+        "--vocab",
+        type=Path,
+        help="text file of names and terms to expect, one per line; can drop repeated "
+        "or filler words, so compare with a run without it",
+    )
     p.add_argument("--no-transcript", action="store_true", help="don't write the plain-text .txt transcript")
     g = p.add_argument_group("cue layout")
     g.add_argument("--max-chars", type=int, default=CueRules.max_chars_per_line, help="characters per line")

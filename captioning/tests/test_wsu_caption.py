@@ -25,6 +25,7 @@ from wsu_caption import (  # noqa: E402
     render_vtt,
     save_words,
     stem_of,
+    tidy_words,
     vtt_timestamp,
     wrap_lines,
 )
@@ -382,3 +383,31 @@ def test_main_no_transcript_and_no_vocab(tmp_path, monkeypatch):
     assert (out / "talk.en.vtt").exists()
     assert not (out / "talk.en.txt").exists()
     assert "vocab" not in json.loads((out / "talk.words.json").read_text())
+
+
+def test_tidy_words_merges_continuations():
+    words = [
+        Word(" over", 0.0, 0.3),
+        Word(" 50", 0.3, 0.5),
+        Word(",000", 0.5, 0.9),
+        Word(" left", 1.0, 1.2),
+        Word("-hand", 1.2, 1.5),
+        Word(" side.", 1.5, 1.8),
+        Word("  ", 1.8, 1.9),
+    ]
+    tidy = tidy_words(words)
+    assert [w.text for w in tidy] == ["over", "50,000", "left-hand", "side."]
+    assert (tidy[1].start, tidy[1].end) == (0.3, 0.9)
+
+
+def test_tidy_words_keeps_separate_words():
+    # Words without leading spaces stay separate unless they start with
+    # punctuation that continues a word; opening quotes start a new word.
+    words = [Word("Hi.", 0.0, 0.2), Word("Next", 0.3, 0.5), Word("“Quote”", 0.6, 0.9)]
+    assert [w.text for w in tidy_words(words)] == ["Hi.", "Next", "“Quote”"]
+
+
+def test_numbers_with_commas_in_cues_and_transcript():
+    words = timed("we get over 50") + [Word(",000", 1.2, 1.5), Word(" results.", 1.5, 1.8)]
+    assert build_cues(words)[0].text == "we get over 50,000 results."
+    assert "over 50,000 results." in render_transcript(words)

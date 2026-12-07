@@ -88,8 +88,17 @@ The terms are given to Whisper as hints for every 30-second window. Keep the
 list short and specific to the recordings: Whisper only uses about the first
 220 tokens (roughly 100–150 words), and the script warns when the list is
 longer. A long or off-topic list can make Whisper hear the terms where they
-weren't said, so check the output. The terms used are recorded in the
-`.words.json`. The vocabulary only applies when audio is transcribed, so it has
+weren't said, so check the output.
+
+Any vocabulary, even a list of terms that never come up, also makes Whisper
+write a tidier version of what was said. In a test on a 70-second library
+instruction clip, a six-term list cut the captions from 224 words to 205: it
+dropped repeated phrases ("we're getting … we are getting …"), fillers such as
+"okay?" and "And probably", and added some odd capitals ("Word Bank"). Captions
+should be verbatim, so use `--vocab` only for recordings where names matter,
+and compare a sample against a run without it before captioning a batch.
+
+The terms used are recorded in the `.words.json`. The vocabulary only applies when audio is transcribed, so it has
 no effect when rebuilding from `.words.json` files.
 
 **Changing the caption layout without re-transcribing.** Pass the
@@ -117,7 +126,7 @@ find captions -name '*.words.json' -exec .venv/bin/python captioning/wsu_caption
 | `--min-duration` | 1 | Shortest a caption stays on screen. Short captions extend into the silence after them. |
 | `--threads` | all cores | CPU threads for the model. |
 | `--video` | off | Download full video rather than audio only. |
-| `--vocab` | none | Text file of names and terms to expect, one per line. See above. |
+| `--vocab` | none | Text file of names and terms to expect, one per line. Can drop repeated or filler words; see above. |
 | `--no-transcript` | off | Don't write the `.txt` transcript. |
 
 A new caption also starts after a sentence ends or after a pause longer than
