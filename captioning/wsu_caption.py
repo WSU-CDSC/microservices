@@ -5,8 +5,9 @@ Replaces the old caption-crunch.sh / vid2watson.rb / watson2vtt.rb workflow.
 
     python wsu_caption.py lecture.mp4 https://youtu.be/... --links links.txt
 
-Each input becomes ``<out>/<name>.<lang>.vtt`` plus ``<out>/<name>.words.json``
-(word-level timestamps). Passing a ``.words.json`` back in rebuilds the VTT with
+Each input becomes ``<out>/<name>.<lang>.vtt``, a plain-text transcript
+``<out>/<name>.<lang>.txt`` and ``<out>/<name>.words.json`` (word-level
+timestamps). Passing a ``.words.json`` back in rebuilds the VTT with
 the current cue settings without re-running the model.
 """
 
@@ -66,6 +67,36 @@ def _join(words: list[Word]) -> str:
     return " ".join(w.text for w in words)
 
 
+OPENERS = "\"“‘([{¿¡"
+
+
+def tidy_words(words: list[Word]) -> list[Word]:
+    """Strip spaces from Whisper's words and drop empty ones.
+
+    Whisper starts each new word with a space. A word without one that starts
+    with punctuation, such as ``,000`` after `` 50`` or ``-hand`` after
+    `` left``, continues the word before it, so the two are merged rather than
+    written as ``50 ,000``.
+    """
+    out: list[Word] = []
+    for raw in words:
+        text = raw.text.strip()
+        if not text:
+            continue
+        continues = (
+            out
+            and not raw.text[0].isspace()
+            and not text[0].isalnum()
+            and text[0] not in OPENERS
+        )
+        if continues:
+            prev = out[-1]
+            out[-1] = Word(prev.text + text, prev.start, max(prev.end, raw.end))
+        else:
+            out.append(Word(text, raw.start, raw.end))
+    return out
+
+
 def _clause_split(words: list[Word]) -> int:
     """Index to split an over-full cue at: after the last clause punctuation in
     its second half, otherwise after the last word."""
@@ -81,11 +112,7 @@ def build_cues(words: list[Word], rules: CueRules = CueRules()) -> list[Cue]:
     groups: list[list[Word]] = []
     current: list[Word] = []
 
-    for raw in words:
-        text = raw.text.strip()
-        if not text:
-            continue
-        word = Word(text, raw.start, raw.end)
+    for word in tidy_words(words):
         if current:
             prev = current[-1]
             pause = word.start - prev.end > rules.max_pause
@@ -156,13 +183,51 @@ def render_vtt(cues: list[Cue]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
+def render_transcript(
+    words: list[Word],
+    paragraph_pause: float = 2.0,
+    long_pause: float = 5.0,
+    max_paragraph: float = 60.0,
+) -> str:
+    """Plain-text transcript: paragraphs, each starting with ``[hh:mm:ss]``.
+
+    A paragraph ends at a sentence end followed by a pause of at least
+    ``paragraph_pause`` seconds, at a sentence end once it has run
+    ``max_paragraph`` seconds, or at any pause of ``long_pause`` seconds.
+    """
+    paragraphs: list[list[Word]] = []
+    current: list[Word] = []
+    for word in tidy_words(words):
+        if current:
+            prev = current[-1]
+            pause = word.start - prev.end
+            sentence_end = prev.text[-1] in SENTENCE_END
+            if (
+                pause >= long_pause
+                or (sentence_end and pause >= paragraph_pause)
+                or (sentence_end and prev.end - current[0].start >= max_paragraph)
+            ):
+                paragraphs.append(current)
+                current = []
+        current.append(word)
+    if current:
+        paragraphs.append(current)
+    blocks = [f"[{vtt_timestamp(p[0].start)[:8]}] {_join(p)}" for p in paragraphs]
+    return "\n\n".join(blocks) + "\n" if blocks else ""
+
+
 # --------------------------------------------------------------------------
 # Words JSON (lets cue settings be re-applied without re-transcribing)
 # --------------------------------------------------------------------------
 
 
-def save_words(path: Path, words: list[Word], language: str, source: str) -> None:
-    payload = {"source": source, "language": language, "words": [asdict(w) for w in words]}
+def save_words(
+    path: Path, words: list[Word], language: str, source: str, vocab: list[str] | None = None
+) -> None:
+    payload: dict = {"source": source, "language": language}
+    if vocab:
+        payload["vocab"] = vocab  # terms Whisper was primed with, for the record
+    payload["words"] = [asdict(w) for w in words]
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
 
 
@@ -232,13 +297,50 @@ def load_model(name: str, threads: int):
     return WhisperModel(name, device="auto", compute_type="auto", cpu_threads=threads)
 
 
-def transcribe(model, media: Path, language: str | None) -> tuple[list[Word], str]:
+def read_vocab(path: Path) -> list[str]:
+    """Terms from a vocabulary file: one per line, ``#`` starts a comment line,
+    blank lines and repeats ignored."""
+    terms: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        term = line.strip()
+        if term and not term.startswith("#") and term not in terms:
+            terms.append(term)
+    return terms
+
+
+def vocab_prompt(terms: list[str]) -> str | None:
+    return ", ".join(terms) or None
+
+
+def check_vocab_length(model, hotwords: str) -> None:
+    """Warn when the vocabulary is longer than Whisper will use. faster-whisper
+    keeps only the first ``max_length // 2 - 1`` tokens of it."""
+    tokenizer = getattr(model, "hf_tokenizer", None)
+    if tokenizer is None:
+        return
+    used = getattr(model, "max_length", 448) // 2 - 1
+    count = len(tokenizer.encode(" " + hotwords).ids)
+    if count > used:
+        log.warning(
+            "Vocabulary is %d tokens; Whisper only uses the first %d, so terms near "
+            "the end of the file are ignored. Keep the list to the terms that matter most.",
+            count, used,
+        )
+
+
+def transcribe(
+    model, media: Path, language: str | None, hotwords: str | None = None
+) -> tuple[list[Word], str]:
+    # The vocabulary goes in as hotwords, not initial_prompt: with
+    # condition_on_previous_text=False, faster-whisper drops initial_prompt
+    # after the first 30 s window, but adds hotwords to every window.
     segments, info = model.transcribe(
         str(media),
         language=language,
         word_timestamps=True,
         vad_filter=True,
         condition_on_previous_text=False,  # avoids runaway repetition on long files
+        hotwords=hotwords,
     )
     words = [
         Word(w.word, w.start, w.end)
@@ -348,6 +450,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--threads", type=int, default=0, help="CPU threads for the model (0 = all)")
     p.add_argument("--video", action="store_true", help="download full video, not just audio")
     p.add_argument("--overwrite", action="store_true", help="redo inputs that already have captions")
+    p.add_argument(
+        "--vocab",
+        type=Path,
+        help="text file of names and terms to expect, one per line; can drop repeated "
+        "or filler words, so compare with a run without it",
+    )
+    p.add_argument("--no-transcript", action="store_true", help="don't write the plain-text .txt transcript")
     g = p.add_argument_group("cue layout")
     g.add_argument("--max-chars", type=int, default=CueRules.max_chars_per_line, help="characters per line")
     g.add_argument("--max-lines", type=int, default=CueRules.max_lines, help="lines per cue")
@@ -376,6 +485,10 @@ def main(argv: list[str] | None = None) -> int:
         min_duration=args.min_duration,
     )
     language = None if args.language == "auto" else args.language
+    vocab = read_vocab(args.vocab) if args.vocab else []
+    hotwords = vocab_prompt(vocab)
+    if vocab:
+        log.info("Using %d vocabulary terms from %s", len(vocab), args.vocab)
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
 
@@ -413,15 +526,21 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 if model is None:
                     model = load_model(args.model, args.threads)
+                    if hotwords:
+                        check_vocab_length(model, hotwords)
                 log.info("Transcribing %s", path.name)
-                words, lang = transcribe(model, path, language)
-                save_words(dest / f"{stem}{WORDS_SUFFIX}", words, lang, str(path.resolve()))
+                words, lang = transcribe(model, path, language, hotwords)
+                save_words(dest / f"{stem}{WORDS_SUFFIX}", words, lang, str(path.resolve()), vocab)
             if not words:
                 log.warning("No speech found in %s; no captions written", path.name)
                 continue
             vtt = dest / f"{stem}.{lang}.vtt"
             vtt.write_text(render_vtt(build_cues(words, rules)), encoding="utf-8")
             log.info("Wrote %s", vtt)
+            if not args.no_transcript:
+                txt = dest / f"{stem}.{lang}.txt"
+                txt.write_text(render_transcript(words), encoding="utf-8")
+                log.info("Wrote %s", txt)
             done += 1
         except Exception:
             log.exception("Failed on %s", path)
